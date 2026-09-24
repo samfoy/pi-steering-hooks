@@ -118,11 +118,12 @@ Checked in order (first found wins):
 A broken config never stops pi from starting. A file that isn't valid JSON is skipped, and the
 next location (or the default rules) is used. A rule with an invalid regex, or with neither
 `pattern` nor `test`, is skipped; a `rules` or `disable` that isn't an array is ignored, so a
-string `disable` turns off no rule. Every other rule still applies. Each problem is printed to
-stderr at load and shown as a notification when the session starts.
+string `disable` turns off no rule. Every other rule still applies. Each problem is shown as a
+notification when the session starts. Outside the interactive TUI (in print, json and RPC mode) it
+is also printed to stderr.
 
-If a rule throws while it is evaluated, it is treated as not matching, and it is printed to stderr
-and shown as a notification once per rule per session.
+If a rule throws while it is evaluated, it is treated as not matching, and it is reported the same
+way, once per rule per session.
 
 ## How It Works
 

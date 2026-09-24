@@ -30,12 +30,12 @@ everything in npm 0.3.0 plus the namespace migration, and fixes what 0.3.0 broke
   neither `pattern` nor `test`, is skipped; a `rules` that isn't an array, a `disable` that is
   neither an array nor a string (for a string, see Changed), a config that isn't an object (such
   as `null`), and malformed JSON are ignored. The other rules still apply, and each problem is
-  printed to stderr and shown as a notification at session start. A malformed project
-  `steering.json` still falls back to `~/.pi/agent/steering.json`, and the message now says
-  which config is used instead.
-- A rule that throws while it is evaluated is treated as not matching, and printed to stderr and
-  shown as a notification once per rule per session. Before, the exception escaped the
-  `tool_call` handler, and pi blocks any tool call whose handler throws.
+  shown as a notification at session start and, outside the interactive TUI, printed to stderr.
+  A malformed project `steering.json` still falls back to `~/.pi/agent/steering.json`, and the
+  message now says which config is used instead.
+- A rule that throws while it is evaluated is treated as not matching, and reported the same way
+  once per rule per session. Before, the exception escaped the `tool_call` handler, and pi blocks
+  any tool call whose handler throws.
 
 ### Added
 

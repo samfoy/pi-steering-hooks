@@ -12,7 +12,7 @@
  *   add custom rules or disable defaults. See README for format.
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 
 import {
@@ -65,15 +65,21 @@ export default function (pi: ExtensionAPI) {
 	const built = buildRuleSet(loaded.config);
 	const where = loaded.path ? ` (${loaded.path})` : "";
 	const errors = [...loaded.errors, ...built.errors.map((e) => e + where)];
-	// eslint-disable-next-line no-console
-	for (const msg of errors) console.error(msg);
 
 	// Rules whose evaluation threw this session, so each is reported once.
 	const reported = new Set<string>();
 
+	// notify is a no-op in print and json mode, so stderr reports there too. In the
+	// TUI, notify shows the message and a raw stderr write would corrupt the screen.
+	const report = (ctx: ExtensionContext, msg: string) => {
+		ctx.ui.notify(msg, "error");
+		// eslint-disable-next-line no-console
+		if (ctx.mode !== "tui") console.error(msg);
+	};
+
 	pi.on("session_start", async (_event, ctx) => {
 		reported.clear();
-		if (errors.length > 0) ctx.ui.notify(errors.join("\n"), "error");
+		if (errors.length > 0) report(ctx, errors.join("\n"));
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
@@ -84,11 +90,10 @@ export default function (pi: ExtensionAPI) {
 				const { name } = compiled.rule;
 				if (!reported.has(name)) {
 					reported.add(name);
-					const msg = `[steering-hooks] Rule "${name}" threw and is treated as not matching: ${err}`;
-					// notify is a no-op in print and json mode; stderr still reaches the user.
-					// eslint-disable-next-line no-console
-					console.error(msg);
-					ctx.ui.notify(msg, "error");
+					report(
+						ctx,
+						`[steering-hooks] Rule "${name}" threw and is treated as not matching: ${err}`,
+					);
 				}
 				return false;
 			}

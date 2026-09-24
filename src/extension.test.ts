@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { DEFAULT_RULES } from "./lib.js";
 import steeringHooks from "./index.js";
@@ -14,12 +14,17 @@ import steeringHooks from "./index.js";
 
 type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
 type Block = { block: boolean; reason: string };
+type Mode = ExtensionContext["mode"];
 
 /**
  * `config` is the project steering.json and `globalConfig`, if given, the
  * ~/.pi/agent one. Each is serialised; a string is written verbatim.
+ * `mode` is pi's run mode, print by default.
  */
-function loadExtension(config: unknown, globalConfig?: unknown) {
+function loadExtension(
+	config: unknown,
+	{ globalConfig, mode = "print" }: { globalConfig?: unknown; mode?: Mode } = {},
+) {
 	const dir = mkdtempSync(join(tmpdir(), "steering-ext-"));
 	const serialise = (c: unknown) => (typeof c === "string" ? c : JSON.stringify(c));
 	writeFileSync(join(dir, "steering.json"), serialise(config));
@@ -38,13 +43,16 @@ function loadExtension(config: unknown, globalConfig?: unknown) {
 			entries.push({ type, data });
 		},
 	} as unknown as ExtensionAPI;
+	// As in pi, hasUI is true in the TUI and in RPC mode.
 	const ctx = {
+		mode,
+		hasUI: mode === "tui" || mode === "rpc",
 		ui: {
 			notify: (message: string, type?: string) => notes.push({ message, type }),
 		},
 	};
 
-	// console.error is captured at load and during tool calls.
+	// console.error is captured at load, at session start and during tool calls.
 	const stderrLines: string[] = [];
 	const captureStderr = () =>
 		mock.method(console, "error", (msg: unknown) => stderrLines.push(String(msg)));
@@ -64,19 +72,24 @@ function loadExtension(config: unknown, globalConfig?: unknown) {
 	}
 	const toolCall = handlers.get("tool_call") ?? [];
 	assert.equal(toolCall.length, 1, "registers exactly one tool_call handler");
-	const call = async (toolName: string, input: object) => {
+	const withStderr = async <T>(fn: () => Promise<T>) => {
 		const stderr = captureStderr();
 		try {
-			return await toolCall[0]({ type: "tool_call", toolName, toolCallId: "t1", input }, ctx);
+			return await fn();
 		} finally {
 			stderr.mock.restore();
 		}
 	};
-	const startSession = async () => {
-		for (const h of handlers.get("session_start") ?? []) {
-			await h({ type: "session_start", reason: "startup" }, ctx);
-		}
-	};
+	const call = (toolName: string, input: object) =>
+		withStderr(() =>
+			toolCall[0]({ type: "tool_call", toolName, toolCallId: "t1", input }, ctx),
+		);
+	const startSession = () =>
+		withStderr(async () => {
+			for (const h of handlers.get("session_start") ?? []) {
+				await h({ type: "session_start", reason: "startup" }, ctx);
+			}
+		});
 	return { call, entries, notes, startSession, stderrLines };
 }
 
@@ -175,16 +188,16 @@ async function assertStillWorking(ext: ReturnType<typeof loadExtension>) {
 	assert.equal(await ext.call("bash", { command: "ls -la" }), undefined);
 }
 
-/** The error reached stderr at load and a notify("error") at session_start. */
+/** The error reached a notify("error") and stderr at session_start. */
 async function assertSurfaced(
 	ext: ReturnType<typeof loadExtension>,
 	pattern: RegExp,
 ) {
+	await ext.startSession();
 	assert.ok(
 		ext.stderrLines.some((l) => pattern.test(l)),
 		`stderr: ${JSON.stringify(ext.stderrLines)}`,
 	);
-	await ext.startSession();
 	const errors = ext.notes.filter((n) => n.type === "error");
 	assert.equal(errors.length, 1, JSON.stringify(ext.notes));
 	assert.match(errors[0].message, pattern);
@@ -250,7 +263,9 @@ describe("extension — fails open on config errors", () => {
 	});
 
 	it("uses the global config when the project one is malformed", async () => {
-		const ext = loadExtension('{ "disable": ["no-force-push" ', { rules: [noCurl] });
+		const ext = loadExtension('{ "disable": ["no-force-push" ', {
+			globalConfig: { rules: [noCurl] },
+		});
 		await assertNoCurlApplies(ext);
 		await assertStillWorking(ext);
 		await assertSurfaced(
@@ -273,23 +288,27 @@ describe("extension — fails open on config errors", () => {
 	});
 });
 
+/** Function rules only exist in code, so put one that throws ahead of the defaults. */
+function loadWithThrowingRule(mode?: Mode) {
+	DEFAULT_RULES.unshift({
+		name: "throws",
+		tool: "bash",
+		reason: "r",
+		test: () => {
+			throw new Error("kaput");
+		},
+	});
+	try {
+		return loadExtension({}, { mode });
+	} finally {
+		DEFAULT_RULES.shift();
+	}
+}
+
 describe("extension — fails open on a rule that throws", () => {
 	let ext: ReturnType<typeof loadExtension>;
 	before(() => {
-		// Function rules only exist in code, so put one ahead of the defaults.
-		DEFAULT_RULES.unshift({
-			name: "throws",
-			tool: "bash",
-			reason: "r",
-			test: () => {
-				throw new Error("kaput");
-			},
-		});
-		try {
-			ext = loadExtension({});
-		} finally {
-			DEFAULT_RULES.shift();
-		}
+		ext = loadWithThrowingRule();
 	});
 
 	it("treats the rule as not matching and still applies the others", async () => {
@@ -310,4 +329,49 @@ describe("extension — fails open on a rule that throws", () => {
 		assert.equal(errors().length, 2, "a new session reports it again");
 		assert.equal(ext.stderrLines.length, 2, JSON.stringify(ext.stderrLines));
 	});
+});
+
+// ─── Reporting per run mode ────────────────────────────────────────
+
+describe("extension — reports on stderr only outside the TUI", () => {
+	const configError = /Config must be a JSON object, got null/;
+	const ruleThrew = /^\[steering-hooks\] Rule "throws" threw .*kaput/;
+	const errorNotes = (ext: ReturnType<typeof loadExtension>) =>
+		ext.notes.filter((n) => n.type === "error").map((n) => n.message);
+
+	it("TUI: a config error is a notification and stderr stays empty", async () => {
+		const ext = loadExtension(null, { mode: "tui" });
+		await ext.startSession();
+		assert.deepEqual(ext.stderrLines, []);
+		assert.equal(errorNotes(ext).length, 1, JSON.stringify(ext.notes));
+		assert.match(errorNotes(ext)[0], configError);
+	});
+
+	it("TUI: a rule that throws is a notification and stderr stays empty", async () => {
+		const ext = loadWithThrowingRule("tui");
+		await ext.startSession();
+		await ext.call("bash", { command: "ls" });
+		assert.deepEqual(ext.stderrLines, []);
+		assert.equal(errorNotes(ext).length, 1, JSON.stringify(ext.notes));
+		assert.match(errorNotes(ext)[0], ruleThrew);
+	});
+
+	for (const mode of ["print", "json", "rpc"] as const) {
+		it(`${mode}: a config error also reaches stderr`, async () => {
+			const ext = loadExtension(null, { mode });
+			await ext.startSession();
+			assert.equal(ext.stderrLines.length, 1, JSON.stringify(ext.stderrLines));
+			assert.match(ext.stderrLines[0], configError);
+			assert.deepEqual(errorNotes(ext), ext.stderrLines);
+		});
+
+		it(`${mode}: a rule that throws also reaches stderr`, async () => {
+			const ext = loadWithThrowingRule(mode);
+			await ext.startSession();
+			await ext.call("bash", { command: "ls" });
+			assert.equal(ext.stderrLines.length, 1, JSON.stringify(ext.stderrLines));
+			assert.match(ext.stderrLines[0], ruleThrew);
+			assert.deepEqual(errorNotes(ext), ext.stderrLines);
+		});
+	}
 });

@@ -313,11 +313,14 @@ function index_default(pi) {
   const built = buildRuleSet(loaded.config);
   const where = loaded.path ? ` (${loaded.path})` : "";
   const errors = [...loaded.errors, ...built.errors.map((e) => e + where)];
-  for (const msg of errors) console.error(msg);
   const reported = /* @__PURE__ */ new Set();
+  const report = (ctx, msg) => {
+    ctx.ui.notify(msg, "error");
+    if (ctx.mode !== "tui") console.error(msg);
+  };
   pi.on("session_start", async (_event, ctx) => {
     reported.clear();
-    if (errors.length > 0) ctx.ui.notify(errors.join("\n"), "error");
+    if (errors.length > 0) report(ctx, errors.join("\n"));
   });
   pi.on("tool_call", async (event, ctx) => {
     const fires = (compiled, input) => {
@@ -327,9 +330,10 @@ function index_default(pi) {
         const { name } = compiled.rule;
         if (!reported.has(name)) {
           reported.add(name);
-          const msg = `[steering-hooks] Rule "${name}" threw and is treated as not matching: ${err}`;
-          console.error(msg);
-          ctx.ui.notify(msg, "error");
+          report(
+            ctx,
+            `[steering-hooks] Rule "${name}" threw and is treated as not matching: ${err}`
+          );
         }
         return false;
       }
