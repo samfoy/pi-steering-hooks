@@ -16,11 +16,14 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 
 import {
-	buildRules,
+	type BashInput,
+	buildRuleSet,
 	type CompiledRule,
+	type EditInput,
 	evaluateRule,
 	extractOverride,
-	loadConfig,
+	readConfig,
+	type WriteInput,
 } from "./lib.js";
 
 // Re-export public API so downstream extensions / tooling can build on top.
@@ -28,6 +31,7 @@ export {
 	type BashInput,
 	type BashRule,
 	buildRules,
+	buildRuleSet,
 	compileRule,
 	type CompiledRule,
 	DEFAULT_RULES,
@@ -39,6 +43,7 @@ export {
 	isScratchPath,
 	isSourceFile,
 	loadConfig,
+	readConfig,
 	type Rule,
 	SCRATCH_PATH_PREFIXES,
 	SOURCE_FILE_EXTENSION_RE,
@@ -54,12 +59,43 @@ export {
 // ─── Extension entry point ─────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
-	const config = loadConfig();
-	const rules = buildRules(config);
+	// Config problems fail open: a bad field or rule is skipped and reported,
+	// and every other rule still applies.
+	const loaded = readConfig();
+	const built = buildRuleSet(loaded.config);
+	const where = loaded.path ? ` (${loaded.path})` : "";
+	const errors = [...loaded.errors, ...built.errors.map((e) => e + where)];
+	const warnings = built.warnings.map((w) => w + where);
+	// eslint-disable-next-line no-console
+	for (const msg of [...errors, ...warnings]) console.error(msg);
 
-	pi.on("tool_call", async (event, _ctx) => {
-		for (const compiled of rules) {
-			const result = await checkRule(pi, compiled, event);
+	// Rules whose evaluation threw this session, so each is reported once.
+	const reported = new Set<string>();
+
+	pi.on("session_start", async (_event, ctx) => {
+		reported.clear();
+		if (errors.length > 0) ctx.ui.notify(errors.join("\n"), "error");
+		if (warnings.length > 0) ctx.ui.notify(warnings.join("\n"), "warning");
+	});
+
+	pi.on("tool_call", async (event, ctx) => {
+		const fires: Evaluate = (compiled, input) => {
+			try {
+				return evaluateRule(compiled, input);
+			} catch (err) {
+				const { name } = compiled.rule;
+				if (!reported.has(name)) {
+					reported.add(name);
+					ctx.ui.notify(
+						`[steering-hooks] Rule "${name}" threw and is treated as not matching: ${err}`,
+						"error",
+					);
+				}
+				return false;
+			}
+		};
+		for (const compiled of built.rules) {
+			const result = await checkRule(pi, compiled, event, fires);
 			if (result) return result;
 		}
 	});
@@ -70,6 +106,11 @@ interface BlockResult {
 	reason: string;
 }
 
+type Evaluate = (
+	compiled: CompiledRule,
+	input: BashInput | WriteInput | EditInput,
+) => boolean;
+
 /**
  * Evaluate a single compiled rule against the event. Returns a block result
  * if the rule fires and isn't overridden; null otherwise.
@@ -79,12 +120,13 @@ async function checkRule(
 	compiled: CompiledRule,
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	event: any,
+	fires: Evaluate,
 ): Promise<BlockResult | null> {
 	const { rule } = compiled;
 
 	if (rule.tool === "bash" && isToolCallEventType("bash", event)) {
 		const input = event.input;
-		if (!evaluateRule(compiled, input)) return null;
+		if (!fires(compiled, input)) return null;
 
 		if (!rule.noOverride) {
 			const reason = extractOverride(input.command, rule.name);
@@ -104,7 +146,7 @@ async function checkRule(
 
 	if (rule.tool === "write" && isToolCallEventType("write", event)) {
 		const input = event.input;
-		if (!evaluateRule(compiled, input)) return null;
+		if (!fires(compiled, input)) return null;
 
 		if (!rule.noOverride) {
 			const reason = extractOverride(input.content || "", rule.name);
@@ -124,7 +166,7 @@ async function checkRule(
 
 	if (rule.tool === "edit" && isToolCallEventType("edit", event)) {
 		const input = event.input;
-		if (!evaluateRule(compiled, input)) return null;
+		if (!fires(compiled, input)) return null;
 
 		if (!rule.noOverride) {
 			const newText = Array.isArray(input.edits)

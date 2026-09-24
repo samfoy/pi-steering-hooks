@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
 	type BashRule,
 	buildRules,
+	buildRuleSet,
 	compileRule,
 	DEFAULT_RULES,
 	evaluateRule,
@@ -635,6 +636,48 @@ describe("buildRules", () => {
 		const compiled = buildRules({});
 		const forcePush = compiled.find((c) => c.rule.name === "no-force-push");
 		assert.ok(forcePush?.patternRe instanceof RegExp);
+	});
+
+	it("still throws on a malformed rule", () => {
+		const bad = { name: "bad", tool: "bash", reason: "r", pattern: "(" } as Rule;
+		assert.throws(() => buildRules({ rules: [bad] }), /invalid 'pattern' regex/);
+	});
+});
+
+describe("buildRuleSet", () => {
+	const names = (set: ReturnType<typeof buildRuleSet>) =>
+		set.rules.map((c) => c.rule.name);
+	const defaults = DEFAULT_RULES.map((r) => r.name);
+	const good: Rule = { name: "good", tool: "bash", pattern: "x", reason: "r" };
+
+	it("skips a bad rule, keeps the rest, and reports it", () => {
+		const bad = { name: "bad", tool: "bash", reason: "r" } as Rule;
+		const set = buildRuleSet({ rules: [bad, null, good] });
+		assert.deepEqual(names(set), [...defaults, "good"]);
+		assert.equal(set.errors.length, 2);
+		assert.match(set.errors[0], /Rule "bad" has neither 'pattern' nor 'test'\. Skipped the rule\./);
+		assert.match(set.errors[1], /'rules' entries must be objects, got null/);
+	});
+
+	it("falls back to the defaults for a non-object config", () => {
+		for (const config of [null, [], "x", 3]) {
+			const set = buildRuleSet(config);
+			assert.deepEqual(names(set), defaults);
+			assert.match(set.errors[0], /Config must be a JSON object/);
+		}
+	});
+
+	it("ignores a non-array `rules` or `disable`", () => {
+		const set = buildRuleSet({ rules: "good", disable: { a: 1 } });
+		assert.deepEqual(names(set), defaults);
+		assert.equal(set.errors.length, 2);
+	});
+
+	it("coerces a string `disable` with a warning", () => {
+		const set = buildRuleSet({ disable: "no-force-push" });
+		assert.ok(!names(set).includes("no-force-push"));
+		assert.deepEqual(set.errors, []);
+		assert.equal(set.warnings.length, 1);
 	});
 });
 

@@ -25,6 +25,20 @@ everything in npm 0.3.0 plus the namespace migration, and fixes what 0.3.0 broke
   runs on `prepack` instead of `prepare`, which needed esbuild when dev dependencies are omitted.
 - The README's install command is `pi install npm:@samfp/pi-steering-hooks`. It lacked the `npm:`
   source prefix.
+- A broken `steering.json` no longer stops pi from starting. Before, the extension threw at load
+  and pi exited 1. Now a rule with an invalid `pattern`, `requires` or `unless` regex, or with
+  neither `pattern` nor `test`, is skipped; a `rules` or `disable` that isn't an array, a config
+  that isn't an object (such as `null`), and malformed JSON are ignored. A string `disable` is
+  treated as a one-element list, with a warning. The other rules still apply, and each problem is
+  printed to stderr and shown as a notification at session start.
+- A rule that throws while it is evaluated is treated as not matching, and reported once per
+  rule per session. Before, the exception escaped the `tool_call` handler, and pi blocks any tool
+  call whose handler throws.
+
+### Added
+
+- `buildRuleSet` and `readConfig`, the non-throwing forms of `buildRules` and `loadConfig` that the
+  extension uses. They return the problems they found instead of throwing or logging them.
 
 ### Changed
 

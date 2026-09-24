@@ -239,10 +239,23 @@ export function compileRule(rule: Rule): CompiledRule {
 	}
 
 	const compiled: CompiledRule = { rule };
-	if (rule.pattern) compiled.patternRe = new RegExp(rule.pattern);
-	if (rule.requires) compiled.requiresRe = new RegExp(rule.requires);
-	if (rule.unless) compiled.unlessRe = new RegExp(rule.unless);
+	if (rule.pattern) compiled.patternRe = compileRegex(rule, "pattern");
+	if (rule.requires) compiled.requiresRe = compileRegex(rule, "requires");
+	if (rule.unless) compiled.unlessRe = compileRegex(rule, "unless");
 	return compiled;
+}
+
+function compileRegex(
+	rule: Rule,
+	field: "pattern" | "requires" | "unless",
+): RegExp {
+	try {
+		return new RegExp(rule[field] as string);
+	} catch (err) {
+		throw new Error(
+			`[steering-hooks] Rule "${rule.name}" has an invalid '${field}' regex: ${(err as Error).message}`,
+		);
+	}
 }
 
 /**
@@ -449,40 +462,128 @@ export const DEFAULT_RULES: Rule[] = [
 // ─── Config loading ────────────────────────────────────────────────
 
 /**
- * Load steering.json from project root or `~/.pi/agent/`. Returns empty config
- * if no file is found or parsing fails.
+ * Read steering.json from project root or `~/.pi/agent/`, never throwing.
+ * The first file that parses wins; a file that fails to parse is reported in
+ * `errors` and the next location is tried. `config` is `{}` if none parses.
+ * The parsed value is not validated here; `buildRuleSet` does that.
  */
-export function loadConfig(cwd: string = process.cwd()): SteeringConfig {
+export function readConfig(cwd: string = process.cwd()): {
+	config: unknown;
+	path?: string;
+	errors: string[];
+} {
 	const candidates = [
 		join(cwd, "steering.json"),
 		join(process.env.HOME || "", ".pi", "agent", "steering.json"),
 	];
 
+	const errors: string[] = [];
 	for (const path of candidates) {
 		if (existsSync(path)) {
 			try {
-				return JSON.parse(readFileSync(path, "utf-8"));
+				return { config: JSON.parse(readFileSync(path, "utf-8")), path, errors };
 			} catch (err) {
-				// eslint-disable-next-line no-console
-				console.error(`[steering-hooks] Failed to parse ${path}: ${err}`);
+				errors.push(`[steering-hooks] Failed to parse ${path}: ${err}`);
 			}
 		}
 	}
-	return {};
+	return { config: {}, errors };
+}
+
+/**
+ * Load steering.json from project root or `~/.pi/agent/`. Returns empty config
+ * if no file is found or parsing fails; parse failures are logged to stderr.
+ */
+export function loadConfig(cwd: string = process.cwd()): SteeringConfig {
+	const { config, errors } = readConfig(cwd);
+	// eslint-disable-next-line no-console
+	for (const msg of errors) console.error(msg);
+	return config as SteeringConfig;
+}
+
+function describeType(value: unknown): string {
+	return value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+}
+
+/**
+ * Combine default rules + config overrides and pre-compile them, never
+ * throwing. A malformed config field or rule is skipped and reported in
+ * `errors`; the remaining rules still apply. `warnings` lists fields that were
+ * coerced rather than dropped.
+ */
+export function buildRuleSet(
+	config: unknown,
+	defaults: Rule[] = DEFAULT_RULES,
+): { rules: CompiledRule[]; errors: string[]; warnings: string[] } {
+	const errors: string[] = [];
+	const warnings: string[] = [];
+
+	const isObject =
+		typeof config === "object" && config !== null && !Array.isArray(config);
+	if (!isObject) {
+		errors.push(
+			`[steering-hooks] Config must be a JSON object, got ${describeType(config)}. Using the default rules.`,
+		);
+	}
+	const { disable, rules: custom } = (isObject ? config : {}) as {
+		disable?: unknown;
+		rules?: unknown;
+	};
+
+	let disabled: unknown[] = [];
+	if (Array.isArray(disable)) {
+		disabled = disable;
+	} else if (typeof disable === "string") {
+		warnings.push(
+			`[steering-hooks] Config 'disable' should be an array; treating "${disable}" as ["${disable}"].`,
+		);
+		disabled = [disable];
+	} else if (disable !== undefined) {
+		errors.push(
+			`[steering-hooks] Config 'disable' must be an array, got ${describeType(disable)}. Ignoring it.`,
+		);
+	}
+
+	let customRules: unknown[] = [];
+	if (Array.isArray(custom)) {
+		customRules = custom;
+	} else if (custom !== undefined) {
+		errors.push(
+			`[steering-hooks] Config 'rules' must be an array, got ${describeType(custom)}. Ignoring it.`,
+		);
+	}
+
+	const candidates = [
+		...defaults.filter((r) => !disabled.includes(r.name)),
+		...customRules,
+	];
+	const rules: CompiledRule[] = [];
+	for (const rule of candidates) {
+		try {
+			if (typeof rule !== "object" || rule === null) {
+				throw new Error(
+					`[steering-hooks] Config 'rules' entries must be objects, got ${JSON.stringify(rule)}.`,
+				);
+			}
+			rules.push(compileRule(rule as Rule));
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			errors.push(`${msg.replace(/\.?$/, ".")} Skipped the rule.`);
+		}
+	}
+	return { rules, errors, warnings };
 }
 
 /**
  * Combine default rules + config overrides, validate, and pre-compile.
- * Throws on malformed rules.
+ * Throws on the first malformed field or rule; `buildRuleSet` skips them
+ * instead.
  */
 export function buildRules(
 	config: SteeringConfig,
 	defaults: Rule[] = DEFAULT_RULES,
 ): CompiledRule[] {
-	const disabled = new Set(config.disable || []);
-	const rules: Rule[] = [
-		...defaults.filter((r) => !disabled.has(r.name)),
-		...(config.rules || []),
-	];
-	return rules.map(compileRule);
+	const { rules, errors } = buildRuleSet(config, defaults);
+	if (errors.length > 0) throw new Error(errors[0]);
+	return rules;
 }

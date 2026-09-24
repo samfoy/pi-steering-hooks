@@ -1,4 +1,4 @@
-import { before, describe, it } from "node:test";
+import { before, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,29 +6,40 @@ import { join } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { DEFAULT_RULES } from "./lib.js";
 import steeringHooks from "./index.js";
 
 // Drives the real extension factory through a stub ExtensionAPI, with HOME and
 // cwd pointed at a temp dir so the maintainer's own steering.json can't leak in.
 
 type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
+type Block = { block: boolean; reason: string };
 
-function loadExtension(config: object) {
+/** `config` is serialised to steering.json; a string is written verbatim. */
+function loadExtension(config: unknown) {
 	const dir = mkdtempSync(join(tmpdir(), "steering-ext-"));
-	writeFileSync(join(dir, "steering.json"), JSON.stringify(config));
-	const handlers: Handler[] = [];
+	const text = typeof config === "string" ? config : JSON.stringify(config);
+	writeFileSync(join(dir, "steering.json"), text);
+	const handlers = new Map<string, Handler[]>();
 	const entries: Array<{ type: string; data: Record<string, unknown> }> = [];
+	const notes: Array<{ message: string; type?: string }> = [];
 	const pi = {
 		on: (name: string, handler: Handler) => {
-			if (name === "tool_call") handlers.push(handler);
+			handlers.set(name, [...(handlers.get(name) ?? []), handler]);
 		},
 		appendEntry: (type: string, data: Record<string, unknown>) => {
 			entries.push({ type, data });
 		},
 	} as unknown as ExtensionAPI;
+	const ctx = {
+		ui: {
+			notify: (message: string, type?: string) => notes.push({ message, type }),
+		},
+	};
 
 	const prevCwd = process.cwd();
 	const prevHome = process.env.HOME;
+	const stderr = mock.method(console, "error", () => {});
 	process.chdir(dir);
 	process.env.HOME = dir;
 	try {
@@ -36,12 +47,20 @@ function loadExtension(config: object) {
 	} finally {
 		process.chdir(prevCwd);
 		process.env.HOME = prevHome;
+		stderr.mock.restore();
 		rmSync(dir, { recursive: true, force: true });
 	}
-	assert.equal(handlers.length, 1, "registers exactly one tool_call handler");
+	const toolCall = handlers.get("tool_call") ?? [];
+	assert.equal(toolCall.length, 1, "registers exactly one tool_call handler");
 	const call = (toolName: string, input: object) =>
-		handlers[0]({ type: "tool_call", toolName, toolCallId: "t1", input }, {});
-	return { call, entries };
+		toolCall[0]({ type: "tool_call", toolName, toolCallId: "t1", input }, ctx);
+	const startSession = async () => {
+		for (const h of handlers.get("session_start") ?? []) {
+			await h({ type: "session_start", reason: "startup" }, ctx);
+		}
+	};
+	const stderrLines = stderr.mock.calls.map((c) => String(c.arguments[0]));
+	return { call, entries, notes, startSession, stderrLines };
 }
 
 describe("extension — edit tool (pi's { path, edits[] } input)", () => {
@@ -118,5 +137,147 @@ describe("extension — bash dispatch and config", () => {
 	it("ignores tools it has no rules for", async () => {
 		const result = await ext.call("read", { path: "/etc/passwd" });
 		assert.equal(result, undefined);
+	});
+
+	it("reports nothing for a valid config", async () => {
+		await ext.startSession();
+		assert.deepEqual(ext.notes, []);
+		assert.deepEqual(ext.stderrLines, []);
+	});
+});
+
+// ─── Fail-open on config and rule errors ───────────────────────────
+
+/** The extension still loads, the defaults still block, harmless calls pass. */
+async function assertStillWorking(ext: ReturnType<typeof loadExtension>) {
+	const forced = (await ext.call("bash", {
+		command: "git push --force origin main",
+	})) as Block;
+	assert.equal(forced?.block, true);
+	assert.match(forced.reason, /\[steering:no-force-push\]/);
+	assert.equal(await ext.call("bash", { command: "ls -la" }), undefined);
+}
+
+/** The error reached stderr at load and a notify("error") at session_start. */
+async function assertSurfaced(
+	ext: ReturnType<typeof loadExtension>,
+	pattern: RegExp,
+) {
+	assert.ok(
+		ext.stderrLines.some((l) => pattern.test(l)),
+		`stderr: ${JSON.stringify(ext.stderrLines)}`,
+	);
+	await ext.startSession();
+	const errors = ext.notes.filter((n) => n.type === "error");
+	assert.equal(errors.length, 1, JSON.stringify(ext.notes));
+	assert.match(errors[0].message, pattern);
+}
+
+describe("extension — fails open on config errors", () => {
+	const noCurl = {
+		name: "no-curl",
+		tool: "bash",
+		pattern: "\\bcurl\\b",
+		reason: "no curl",
+	};
+
+	async function assertNoCurlApplies(ext: ReturnType<typeof loadExtension>) {
+		const result = (await ext.call("bash", { command: "curl x.test" })) as Block;
+		assert.equal(result?.block, true);
+		assert.match(result.reason, /\[steering:no-curl\]/);
+	}
+
+	for (const field of ["pattern", "requires", "unless"]) {
+		it(`skips a rule with an invalid '${field}' regex`, async () => {
+			const bad = { name: "bad-regex", tool: "bash", pattern: "x", reason: "r" };
+			const ext = loadExtension({ rules: [{ ...bad, [field]: "(" }, noCurl] });
+			await assertStillWorking(ext);
+			await assertNoCurlApplies(ext);
+			await assertSurfaced(
+				ext,
+				new RegExp(`Rule "bad-regex" has an invalid '${field}' regex`),
+			);
+		});
+	}
+
+	it("ignores a non-array `rules` and keeps the other fields", async () => {
+		const ext = loadExtension({
+			disable: ["conventional-commits"],
+			rules: noCurl,
+		});
+		await assertStillWorking(ext);
+		assert.equal(await ext.call("bash", { command: 'git commit -m "wip"' }), undefined);
+		assert.equal(await ext.call("bash", { command: "curl x.test" }), undefined);
+		await assertSurfaced(ext, /'rules' must be an array, got object/);
+	});
+
+	it("uses the default rules for a null config", async () => {
+		const ext = loadExtension(null);
+		await assertStillWorking(ext);
+		await assertSurfaced(ext, /Config must be a JSON object, got null/);
+	});
+
+	it("skips a rule with neither `pattern` nor `test`", async () => {
+		const ext = loadExtension({
+			rules: [{ name: "no-body", tool: "bash", reason: "r" }, noCurl],
+		});
+		await assertStillWorking(ext);
+		await assertNoCurlApplies(ext);
+		await assertSurfaced(ext, /Rule "no-body" has neither 'pattern' nor 'test'/);
+	});
+
+	it("uses the default rules for malformed JSON", async () => {
+		const ext = loadExtension('{ "disable": ["no-force-push" ');
+		await assertStillWorking(ext);
+		await assertSurfaced(ext, /Failed to parse .*steering\.json/);
+	});
+
+	it("coerces a string `disable` to an array, with a warning", async () => {
+		const ext = loadExtension({ disable: "conventional-commits" });
+		await assertStillWorking(ext);
+		assert.equal(await ext.call("bash", { command: 'git commit -m "wip"' }), undefined);
+		await ext.startSession();
+		assert.deepEqual(
+			ext.notes.map((n) => n.type),
+			["warning"],
+		);
+		assert.match(ext.notes[0].message, /'disable' should be an array/);
+		assert.ok(ext.stderrLines.some((l) => /'disable' should be an array/.test(l)));
+	});
+});
+
+describe("extension — fails open on a rule that throws", () => {
+	let ext: ReturnType<typeof loadExtension>;
+	before(() => {
+		// Function rules only exist in code, so put one ahead of the defaults.
+		DEFAULT_RULES.unshift({
+			name: "throws",
+			tool: "bash",
+			reason: "r",
+			test: () => {
+				throw new Error("kaput");
+			},
+		});
+		try {
+			ext = loadExtension({});
+		} finally {
+			DEFAULT_RULES.shift();
+		}
+	});
+
+	it("treats the rule as not matching and still applies the others", async () => {
+		await ext.startSession();
+		await assertStillWorking(ext);
+	});
+
+	it("notifies once per rule per session", async () => {
+		await ext.call("bash", { command: "ls" });
+		const errors = () => ext.notes.filter((n) => n.type === "error");
+		assert.equal(errors().length, 1, JSON.stringify(ext.notes));
+		assert.match(errors()[0].message, /Rule "throws" threw .*kaput/);
+
+		await ext.startSession();
+		await ext.call("bash", { command: "ls" });
+		assert.equal(errors().length, 2, "a new session reports it again");
 	});
 });

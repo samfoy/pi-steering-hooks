@@ -75,10 +75,19 @@ function compileRule(rule) {
     );
   }
   const compiled = { rule };
-  if (rule.pattern) compiled.patternRe = new RegExp(rule.pattern);
-  if (rule.requires) compiled.requiresRe = new RegExp(rule.requires);
-  if (rule.unless) compiled.unlessRe = new RegExp(rule.unless);
+  if (rule.pattern) compiled.patternRe = compileRegex(rule, "pattern");
+  if (rule.requires) compiled.requiresRe = compileRegex(rule, "requires");
+  if (rule.unless) compiled.unlessRe = compileRegex(rule, "unless");
   return compiled;
+}
+function compileRegex(rule, field) {
+  try {
+    return new RegExp(rule[field]);
+  } catch (err) {
+    throw new Error(
+      `[steering-hooks] Rule "${rule.name}" has an invalid '${field}' regex: ${err.message}`
+    );
+  }
 }
 function selectField(rule, input) {
   if (rule.tool === "bash") {
@@ -220,47 +229,129 @@ var DEFAULT_RULES = [
     }
   }
 ];
-function loadConfig(cwd = process.cwd()) {
+function readConfig(cwd = process.cwd()) {
   const candidates = [
     join(cwd, "steering.json"),
     join(process.env.HOME || "", ".pi", "agent", "steering.json")
   ];
+  const errors = [];
   for (const path of candidates) {
     if (existsSync(path)) {
       try {
-        return JSON.parse(readFileSync(path, "utf-8"));
+        return { config: JSON.parse(readFileSync(path, "utf-8")), path, errors };
       } catch (err) {
-        console.error(`[steering-hooks] Failed to parse ${path}: ${err}`);
+        errors.push(`[steering-hooks] Failed to parse ${path}: ${err}`);
       }
     }
   }
-  return {};
+  return { config: {}, errors };
+}
+function loadConfig(cwd = process.cwd()) {
+  const { config, errors } = readConfig(cwd);
+  for (const msg of errors) console.error(msg);
+  return config;
+}
+function describeType(value) {
+  return value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+}
+function buildRuleSet(config, defaults = DEFAULT_RULES) {
+  const errors = [];
+  const warnings = [];
+  const isObject = typeof config === "object" && config !== null && !Array.isArray(config);
+  if (!isObject) {
+    errors.push(
+      `[steering-hooks] Config must be a JSON object, got ${describeType(config)}. Using the default rules.`
+    );
+  }
+  const { disable, rules: custom } = isObject ? config : {};
+  let disabled = [];
+  if (Array.isArray(disable)) {
+    disabled = disable;
+  } else if (typeof disable === "string") {
+    warnings.push(
+      `[steering-hooks] Config 'disable' should be an array; treating "${disable}" as ["${disable}"].`
+    );
+    disabled = [disable];
+  } else if (disable !== void 0) {
+    errors.push(
+      `[steering-hooks] Config 'disable' must be an array, got ${describeType(disable)}. Ignoring it.`
+    );
+  }
+  let customRules = [];
+  if (Array.isArray(custom)) {
+    customRules = custom;
+  } else if (custom !== void 0) {
+    errors.push(
+      `[steering-hooks] Config 'rules' must be an array, got ${describeType(custom)}. Ignoring it.`
+    );
+  }
+  const candidates = [
+    ...defaults.filter((r) => !disabled.includes(r.name)),
+    ...customRules
+  ];
+  const rules = [];
+  for (const rule of candidates) {
+    try {
+      if (typeof rule !== "object" || rule === null) {
+        throw new Error(
+          `[steering-hooks] Config 'rules' entries must be objects, got ${JSON.stringify(rule)}.`
+        );
+      }
+      rules.push(compileRule(rule));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`${msg.replace(/\.?$/, ".")} Skipped the rule.`);
+    }
+  }
+  return { rules, errors, warnings };
 }
 function buildRules(config, defaults = DEFAULT_RULES) {
-  const disabled = new Set(config.disable || []);
-  const rules = [
-    ...defaults.filter((r) => !disabled.has(r.name)),
-    ...config.rules || []
-  ];
-  return rules.map(compileRule);
+  const { rules, errors } = buildRuleSet(config, defaults);
+  if (errors.length > 0) throw new Error(errors[0]);
+  return rules;
 }
 
 // src/index.ts
 function index_default(pi) {
-  const config = loadConfig();
-  const rules = buildRules(config);
-  pi.on("tool_call", async (event, _ctx) => {
-    for (const compiled of rules) {
-      const result = await checkRule(pi, compiled, event);
+  const loaded = readConfig();
+  const built = buildRuleSet(loaded.config);
+  const where = loaded.path ? ` (${loaded.path})` : "";
+  const errors = [...loaded.errors, ...built.errors.map((e) => e + where)];
+  const warnings = built.warnings.map((w) => w + where);
+  for (const msg of [...errors, ...warnings]) console.error(msg);
+  const reported = /* @__PURE__ */ new Set();
+  pi.on("session_start", async (_event, ctx) => {
+    reported.clear();
+    if (errors.length > 0) ctx.ui.notify(errors.join("\n"), "error");
+    if (warnings.length > 0) ctx.ui.notify(warnings.join("\n"), "warning");
+  });
+  pi.on("tool_call", async (event, ctx) => {
+    const fires = (compiled, input) => {
+      try {
+        return evaluateRule(compiled, input);
+      } catch (err) {
+        const { name } = compiled.rule;
+        if (!reported.has(name)) {
+          reported.add(name);
+          ctx.ui.notify(
+            `[steering-hooks] Rule "${name}" threw and is treated as not matching: ${err}`,
+            "error"
+          );
+        }
+        return false;
+      }
+    };
+    for (const compiled of built.rules) {
+      const result = await checkRule(pi, compiled, event, fires);
       if (result) return result;
     }
   });
 }
-async function checkRule(pi, compiled, event) {
+async function checkRule(pi, compiled, event, fires) {
   const { rule } = compiled;
   if (rule.tool === "bash" && isToolCallEventType("bash", event)) {
     const input = event.input;
-    if (!evaluateRule(compiled, input)) return null;
+    if (!fires(compiled, input)) return null;
     if (!rule.noOverride) {
       const reason = extractOverride(input.command, rule.name);
       if (reason) {
@@ -277,7 +368,7 @@ async function checkRule(pi, compiled, event) {
   }
   if (rule.tool === "write" && isToolCallEventType("write", event)) {
     const input = event.input;
-    if (!evaluateRule(compiled, input)) return null;
+    if (!fires(compiled, input)) return null;
     if (!rule.noOverride) {
       const reason = extractOverride(input.content || "", rule.name);
       if (reason) {
@@ -294,7 +385,7 @@ async function checkRule(pi, compiled, event) {
   }
   if (rule.tool === "edit" && isToolCallEventType("edit", event)) {
     const input = event.input;
-    if (!evaluateRule(compiled, input)) return null;
+    if (!fires(compiled, input)) return null;
     if (!rule.noOverride) {
       const newText = Array.isArray(input.edits) ? input.edits.map((e) => e.newText || "").join("\n") : "";
       const reason = extractOverride(newText, rule.name);
@@ -328,6 +419,7 @@ export {
   DEFAULT_RULES,
   SCRATCH_PATH_PREFIXES,
   SOURCE_FILE_EXTENSION_RE,
+  buildRuleSet,
   buildRules,
   compileRule,
   index_default as default,
@@ -337,6 +429,7 @@ export {
   isScratchPath,
   isSourceFile,
   loadConfig,
+  readConfig,
   stripBashComments,
   stripHeredocBodies,
   stripQuotedStrings,
