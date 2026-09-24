@@ -234,17 +234,19 @@ function readConfig(cwd = process.cwd()) {
     join(cwd, "steering.json"),
     join(process.env.HOME || "", ".pi", "agent", "steering.json")
   ];
-  const errors = [];
+  const failures = [];
   for (const path of candidates) {
     if (existsSync(path)) {
       try {
-        return { config: JSON.parse(readFileSync(path, "utf-8")), path, errors };
+        const config = JSON.parse(readFileSync(path, "utf-8"));
+        const errors = failures.map((f) => `${f} Using ~/.pi/agent/steering.json instead.`);
+        return { config, path, errors };
       } catch (err) {
-        errors.push(`[steering-hooks] Failed to parse ${path}: ${err}`);
+        failures.push(`[steering-hooks] Failed to parse ${path}: ${String(err).replace(/\.?$/, ".")}`);
       }
     }
   }
-  return { config: {}, errors };
+  return { config: {}, errors: failures.map((f) => `${f} Using the default rules.`) };
 }
 function loadConfig(cwd = process.cwd()) {
   const { config, errors } = readConfig(cwd);
@@ -256,7 +258,6 @@ function describeType(value) {
 }
 function buildRuleSet(config, defaults = DEFAULT_RULES) {
   const errors = [];
-  const warnings = [];
   const isObject = typeof config === "object" && config !== null && !Array.isArray(config);
   if (!isObject) {
     errors.push(
@@ -267,14 +268,9 @@ function buildRuleSet(config, defaults = DEFAULT_RULES) {
   let disabled = [];
   if (Array.isArray(disable)) {
     disabled = disable;
-  } else if (typeof disable === "string") {
-    warnings.push(
-      `[steering-hooks] Config 'disable' should be an array; treating "${disable}" as ["${disable}"].`
-    );
-    disabled = [disable];
   } else if (disable !== void 0) {
     errors.push(
-      `[steering-hooks] Config 'disable' must be an array, got ${describeType(disable)}. Ignoring it.`
+      `[steering-hooks] Config "disable" must be an array of rule names; ignoring it (got ${describeType(disable)}).`
     );
   }
   let customRules = [];
@@ -303,7 +299,7 @@ function buildRuleSet(config, defaults = DEFAULT_RULES) {
       errors.push(`${msg.replace(/\.?$/, ".")} Skipped the rule.`);
     }
   }
-  return { rules, errors, warnings };
+  return { rules, errors };
 }
 function buildRules(config, defaults = DEFAULT_RULES) {
   const { rules, errors } = buildRuleSet(config, defaults);
@@ -317,13 +313,11 @@ function index_default(pi) {
   const built = buildRuleSet(loaded.config);
   const where = loaded.path ? ` (${loaded.path})` : "";
   const errors = [...loaded.errors, ...built.errors.map((e) => e + where)];
-  const warnings = built.warnings.map((w) => w + where);
-  for (const msg of [...errors, ...warnings]) console.error(msg);
+  for (const msg of errors) console.error(msg);
   const reported = /* @__PURE__ */ new Set();
   pi.on("session_start", async (_event, ctx) => {
     reported.clear();
     if (errors.length > 0) ctx.ui.notify(errors.join("\n"), "error");
-    if (warnings.length > 0) ctx.ui.notify(warnings.join("\n"), "warning");
   });
   pi.on("tool_call", async (event, ctx) => {
     const fires = (compiled, input) => {
@@ -333,10 +327,9 @@ function index_default(pi) {
         const { name } = compiled.rule;
         if (!reported.has(name)) {
           reported.add(name);
-          ctx.ui.notify(
-            `[steering-hooks] Rule "${name}" threw and is treated as not matching: ${err}`,
-            "error"
-          );
+          const msg = `[steering-hooks] Rule "${name}" threw and is treated as not matching: ${err}`;
+          console.error(msg);
+          ctx.ui.notify(msg, "error");
         }
         return false;
       }

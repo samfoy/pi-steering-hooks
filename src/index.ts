@@ -65,9 +65,8 @@ export default function (pi: ExtensionAPI) {
 	const built = buildRuleSet(loaded.config);
 	const where = loaded.path ? ` (${loaded.path})` : "";
 	const errors = [...loaded.errors, ...built.errors.map((e) => e + where)];
-	const warnings = built.warnings.map((w) => w + where);
 	// eslint-disable-next-line no-console
-	for (const msg of [...errors, ...warnings]) console.error(msg);
+	for (const msg of errors) console.error(msg);
 
 	// Rules whose evaluation threw this session, so each is reported once.
 	const reported = new Set<string>();
@@ -75,7 +74,6 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		reported.clear();
 		if (errors.length > 0) ctx.ui.notify(errors.join("\n"), "error");
-		if (warnings.length > 0) ctx.ui.notify(warnings.join("\n"), "warning");
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
@@ -86,10 +84,11 @@ export default function (pi: ExtensionAPI) {
 				const { name } = compiled.rule;
 				if (!reported.has(name)) {
 					reported.add(name);
-					ctx.ui.notify(
-						`[steering-hooks] Rule "${name}" threw and is treated as not matching: ${err}`,
-						"error",
-					);
+					const msg = `[steering-hooks] Rule "${name}" threw and is treated as not matching: ${err}`;
+					// notify is a no-op in print and json mode; stderr still reaches the user.
+					// eslint-disable-next-line no-console
+					console.error(msg);
+					ctx.ui.notify(msg, "error");
 				}
 				return false;
 			}

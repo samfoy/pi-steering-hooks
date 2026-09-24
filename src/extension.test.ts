@@ -1,6 +1,6 @@
 import { before, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,11 +15,18 @@ import steeringHooks from "./index.js";
 type Handler = (event: unknown, ctx: unknown) => Promise<unknown>;
 type Block = { block: boolean; reason: string };
 
-/** `config` is serialised to steering.json; a string is written verbatim. */
-function loadExtension(config: unknown) {
+/**
+ * `config` is the project steering.json and `globalConfig`, if given, the
+ * ~/.pi/agent one. Each is serialised; a string is written verbatim.
+ */
+function loadExtension(config: unknown, globalConfig?: unknown) {
 	const dir = mkdtempSync(join(tmpdir(), "steering-ext-"));
-	const text = typeof config === "string" ? config : JSON.stringify(config);
-	writeFileSync(join(dir, "steering.json"), text);
+	const serialise = (c: unknown) => (typeof c === "string" ? c : JSON.stringify(c));
+	writeFileSync(join(dir, "steering.json"), serialise(config));
+	if (globalConfig !== undefined) {
+		mkdirSync(join(dir, ".pi", "agent"), { recursive: true });
+		writeFileSync(join(dir, ".pi", "agent", "steering.json"), serialise(globalConfig));
+	}
 	const handlers = new Map<string, Handler[]>();
 	const entries: Array<{ type: string; data: Record<string, unknown> }> = [];
 	const notes: Array<{ message: string; type?: string }> = [];
@@ -37,9 +44,14 @@ function loadExtension(config: unknown) {
 		},
 	};
 
+	// console.error is captured at load and during tool calls.
+	const stderrLines: string[] = [];
+	const captureStderr = () =>
+		mock.method(console, "error", (msg: unknown) => stderrLines.push(String(msg)));
+
 	const prevCwd = process.cwd();
 	const prevHome = process.env.HOME;
-	const stderr = mock.method(console, "error", () => {});
+	const stderr = captureStderr();
 	process.chdir(dir);
 	process.env.HOME = dir;
 	try {
@@ -52,14 +64,19 @@ function loadExtension(config: unknown) {
 	}
 	const toolCall = handlers.get("tool_call") ?? [];
 	assert.equal(toolCall.length, 1, "registers exactly one tool_call handler");
-	const call = (toolName: string, input: object) =>
-		toolCall[0]({ type: "tool_call", toolName, toolCallId: "t1", input }, ctx);
+	const call = async (toolName: string, input: object) => {
+		const stderr = captureStderr();
+		try {
+			return await toolCall[0]({ type: "tool_call", toolName, toolCallId: "t1", input }, ctx);
+		} finally {
+			stderr.mock.restore();
+		}
+	};
 	const startSession = async () => {
 		for (const h of handlers.get("session_start") ?? []) {
 			await h({ type: "session_start", reason: "startup" }, ctx);
 		}
 	};
-	const stderrLines = stderr.mock.calls.map((c) => String(c.arguments[0]));
 	return { call, entries, notes, startSession, stderrLines };
 }
 
@@ -229,20 +246,30 @@ describe("extension — fails open on config errors", () => {
 	it("uses the default rules for malformed JSON", async () => {
 		const ext = loadExtension('{ "disable": ["no-force-push" ');
 		await assertStillWorking(ext);
-		await assertSurfaced(ext, /Failed to parse .*steering\.json/);
+		await assertSurfaced(ext, /Failed to parse .*steering\.json: .* Using the default rules\.$/);
 	});
 
-	it("coerces a string `disable` to an array, with a warning", async () => {
+	it("uses the global config when the project one is malformed", async () => {
+		const ext = loadExtension('{ "disable": ["no-force-push" ', { rules: [noCurl] });
+		await assertNoCurlApplies(ext);
+		await assertStillWorking(ext);
+		await assertSurfaced(
+			ext,
+			/Failed to parse .*steering\.json: .* Using ~\/\.pi\/agent\/steering\.json instead\.$/,
+		);
+	});
+
+	it("ignores a string `disable`, so every rule stays on", async () => {
 		const ext = loadExtension({ disable: "conventional-commits" });
 		await assertStillWorking(ext);
-		assert.equal(await ext.call("bash", { command: 'git commit -m "wip"' }), undefined);
-		await ext.startSession();
+		const commit = (await ext.call("bash", { command: 'git commit -m "wip"' })) as Block;
+		assert.equal(commit?.block, true);
+		assert.match(commit.reason, /\[steering:conventional-commits\]/);
+		await assertSurfaced(ext, /"disable" must be an array of rule names; ignoring it/);
 		assert.deepEqual(
 			ext.notes.map((n) => n.type),
-			["warning"],
+			["error"],
 		);
-		assert.match(ext.notes[0].message, /'disable' should be an array/);
-		assert.ok(ext.stderrLines.some((l) => /'disable' should be an array/.test(l)));
 	});
 });
 
@@ -270,14 +297,17 @@ describe("extension — fails open on a rule that throws", () => {
 		await assertStillWorking(ext);
 	});
 
-	it("notifies once per rule per session", async () => {
+	it("reports once per rule per session, by notify and on stderr", async () => {
 		await ext.call("bash", { command: "ls" });
 		const errors = () => ext.notes.filter((n) => n.type === "error");
 		assert.equal(errors().length, 1, JSON.stringify(ext.notes));
-		assert.match(errors()[0].message, /Rule "throws" threw .*kaput/);
+		assert.match(errors()[0].message, /^\[steering-hooks\] Rule "throws" threw .*kaput/);
+		// notify is a no-op in print and json mode, so stderr is the only report there.
+		assert.deepEqual(ext.stderrLines, [errors()[0].message]);
 
 		await ext.startSession();
 		await ext.call("bash", { command: "ls" });
 		assert.equal(errors().length, 2, "a new session reports it again");
+		assert.equal(ext.stderrLines.length, 2, JSON.stringify(ext.stderrLines));
 	});
 });

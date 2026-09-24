@@ -464,8 +464,9 @@ export const DEFAULT_RULES: Rule[] = [
 /**
  * Read steering.json from project root or `~/.pi/agent/`, never throwing.
  * The first file that parses wins; a file that fails to parse is reported in
- * `errors` and the next location is tried. `config` is `{}` if none parses.
- * The parsed value is not validated here; `buildRuleSet` does that.
+ * `errors`, with what is used instead, and the next location is tried.
+ * `config` is `{}` if none parses. The parsed value is not validated here;
+ * `buildRuleSet` does that.
  */
 export function readConfig(cwd: string = process.cwd()): {
 	config: unknown;
@@ -477,17 +478,20 @@ export function readConfig(cwd: string = process.cwd()): {
 		join(process.env.HOME || "", ".pi", "agent", "steering.json"),
 	];
 
-	const errors: string[] = [];
+	const failures: string[] = [];
 	for (const path of candidates) {
 		if (existsSync(path)) {
 			try {
-				return { config: JSON.parse(readFileSync(path, "utf-8")), path, errors };
+				const config = JSON.parse(readFileSync(path, "utf-8"));
+				// Only the global file can parse after an earlier one failed.
+				const errors = failures.map((f) => `${f} Using ~/.pi/agent/steering.json instead.`);
+				return { config, path, errors };
 			} catch (err) {
-				errors.push(`[steering-hooks] Failed to parse ${path}: ${err}`);
+				failures.push(`[steering-hooks] Failed to parse ${path}: ${String(err).replace(/\.?$/, ".")}`);
 			}
 		}
 	}
-	return { config: {}, errors };
+	return { config: {}, errors: failures.map((f) => `${f} Using the default rules.`) };
 }
 
 /**
@@ -508,15 +512,13 @@ function describeType(value: unknown): string {
 /**
  * Combine default rules + config overrides and pre-compile them, never
  * throwing. A malformed config field or rule is skipped and reported in
- * `errors`; the remaining rules still apply. `warnings` lists fields that were
- * coerced rather than dropped.
+ * `errors`; the remaining rules still apply.
  */
 export function buildRuleSet(
 	config: unknown,
 	defaults: Rule[] = DEFAULT_RULES,
-): { rules: CompiledRule[]; errors: string[]; warnings: string[] } {
+): { rules: CompiledRule[]; errors: string[] } {
 	const errors: string[] = [];
-	const warnings: string[] = [];
 
 	const isObject =
 		typeof config === "object" && config !== null && !Array.isArray(config);
@@ -530,17 +532,13 @@ export function buildRuleSet(
 		rules?: unknown;
 	};
 
+	// Ignoring a malformed `disable` keeps every rule on, the safe side.
 	let disabled: unknown[] = [];
 	if (Array.isArray(disable)) {
 		disabled = disable;
-	} else if (typeof disable === "string") {
-		warnings.push(
-			`[steering-hooks] Config 'disable' should be an array; treating "${disable}" as ["${disable}"].`,
-		);
-		disabled = [disable];
 	} else if (disable !== undefined) {
 		errors.push(
-			`[steering-hooks] Config 'disable' must be an array, got ${describeType(disable)}. Ignoring it.`,
+			`[steering-hooks] Config "disable" must be an array of rule names; ignoring it (got ${describeType(disable)}).`,
 		);
 	}
 
@@ -571,7 +569,7 @@ export function buildRuleSet(
 			errors.push(`${msg.replace(/\.?$/, ".")} Skipped the rule.`);
 		}
 	}
-	return { rules, errors, warnings };
+	return { rules, errors };
 }
 
 /**

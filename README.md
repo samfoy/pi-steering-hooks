@@ -117,12 +117,12 @@ Checked in order (first found wins):
 
 A broken config never stops pi from starting. A file that isn't valid JSON is skipped, and the
 next location (or the default rules) is used. A rule with an invalid regex, or with neither
-`pattern` nor `test`, is skipped; a `rules` or `disable` that isn't an array is ignored (a string
-`disable` is treated as a one-element list, with a warning). Every other rule still applies. Each
-problem is printed to stderr at load and shown as a notification when the session starts.
+`pattern` nor `test`, is skipped; a `rules` or `disable` that isn't an array is ignored, so a
+string `disable` turns off no rule. Every other rule still applies. Each problem is printed to
+stderr at load and shown as a notification when the session starts.
 
-If a rule throws while it is evaluated, it is treated as not matching, and a notification is
-shown once per rule per session.
+If a rule throws while it is evaluated, it is treated as not matching, and it is printed to stderr
+and shown as a notification once per rule per session.
 
 ## How It Works
 
@@ -199,7 +199,7 @@ const noHeredocToFile: BashRule = {
 };
 ```
 
-`pattern` and `test` are mutually exclusive — `compileRule` throws if a rule has both or neither. `buildRules` throws on the first malformed rule; `buildRuleSet` skips it and returns `{ rules, errors, warnings }`, which is what the extension uses. Likewise `readConfig` returns parse errors instead of logging them.
+`pattern` and `test` are mutually exclusive — `compileRule` throws if a rule has both or neither. `buildRules` throws on the first malformed rule; `buildRuleSet` skips it and returns `{ rules, errors }`, which is what the extension uses. Likewise `readConfig` returns parse errors instead of logging them.
 
 Function rules can only be added in code (not from `steering.json`, which is JSON).
 

@@ -673,11 +673,11 @@ describe("buildRuleSet", () => {
 		assert.equal(set.errors.length, 2);
 	});
 
-	it("coerces a string `disable` with a warning", () => {
+	it("ignores a string `disable`, so no rule is turned off", () => {
 		const set = buildRuleSet({ disable: "no-force-push" });
-		assert.ok(!names(set).includes("no-force-push"));
-		assert.deepEqual(set.errors, []);
-		assert.equal(set.warnings.length, 1);
+		assert.deepEqual(names(set), defaults);
+		assert.equal(set.errors.length, 1);
+		assert.match(set.errors[0], /"disable" must be an array of rule names; ignoring it/);
 	});
 });
 

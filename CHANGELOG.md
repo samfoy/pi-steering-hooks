@@ -27,13 +27,15 @@ everything in npm 0.3.0 plus the namespace migration, and fixes what 0.3.0 broke
   source prefix.
 - A broken `steering.json` no longer stops pi from starting. Before, the extension threw at load
   and pi exited 1. Now a rule with an invalid `pattern`, `requires` or `unless` regex, or with
-  neither `pattern` nor `test`, is skipped; a `rules` or `disable` that isn't an array, a config
-  that isn't an object (such as `null`), and malformed JSON are ignored. A string `disable` is
-  treated as a one-element list, with a warning. The other rules still apply, and each problem is
-  printed to stderr and shown as a notification at session start.
-- A rule that throws while it is evaluated is treated as not matching, and reported once per
-  rule per session. Before, the exception escaped the `tool_call` handler, and pi blocks any tool
-  call whose handler throws.
+  neither `pattern` nor `test`, is skipped; a `rules` that isn't an array, a `disable` that is
+  neither an array nor a string (for a string, see Changed), a config that isn't an object (such
+  as `null`), and malformed JSON are ignored. The other rules still apply, and each problem is
+  printed to stderr and shown as a notification at session start. A malformed project
+  `steering.json` still falls back to `~/.pi/agent/steering.json`, and the message now says
+  which config is used instead.
+- A rule that throws while it is evaluated is treated as not matching, and printed to stderr and
+  shown as a notification once per rule per session. Before, the exception escaped the
+  `tool_call` handler, and pi blocks any tool call whose handler throws.
 
 ### Added
 
@@ -42,6 +44,8 @@ everything in npm 0.3.0 plus the namespace migration, and fixes what 0.3.0 broke
 
 ### Changed
 
+- A string `disable`, such as `"disable": "no-force-push"`, is now reported instead of silently
+  ignored. As in 0.3.0 it turns off no rule; `disable` must be an array of rule names.
 - Tests are no longer in the npm tarball. `CHANGELOG.md` is.
 - `engines.node` is `>=22.19.0`, pi's own minimum.
 - CI runs typecheck, tests and build, and checks that the committed `dist/` is up to date.
