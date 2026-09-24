@@ -1,6 +1,6 @@
 {
   "name": "@samfp/pi-steering-hooks",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "Deterministic tool-call guardrails for pi — enforce rules with before-tool hooks instead of prompts. Zero token cost, 100% reliability.",
   "keywords": [
     "pi-package",
@@ -10,32 +10,50 @@
     "safety",
     "hooks"
   ],
-  "files": [
-    "src",
-    "README.md",
-    "LICENSE"
-  ],
-  "type": "module",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/samfoy/pi-steering-hooks"
+    "url": "git+https://github.com/samfoy/pi-steering-hooks.git"
   },
+  "homepage": "https://github.com/samfoy/pi-steering-hooks#readme",
+  "bugs": {
+    "url": "https://github.com/samfoy/pi-steering-hooks/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./src/index.ts",
+  "files": [
+    "dist",
+    "src",
+    "!src/**/*.test.ts",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
   "pi": {
     "extensions": [
-      "./src/index.ts"
+      "./dist/index.js"
     ]
+  },
+  "engines": {
+    "node": ">=22.19.0"
   },
   "scripts": {
     "test": "node --test --import tsx src/**/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=dist/index.js --sourcemap --packages=external",
+    "check": "tsc --noEmit",
+    "dev": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=dist/index.js --sourcemap --watch --packages=external",
+    "prepack": "npm run build"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"
   },
   "devDependencies": {
-    "@types/node": "^22.15.21",
-    "tsx": "^4.19.4",
-    "typescript": "^5.8.3"
+    "@earendil-works/pi-coding-agent": "^0.87.1",
+    "@types/node": "^22.20.4",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3"
   }
 }
