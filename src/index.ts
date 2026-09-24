@@ -1,12 +1,9 @@
 /**
- * Steering Hooks — deterministic enforcement of agent rules.
+ * pi-steering-hooks — pi-extension entry point.
  *
- * Converts prompt-based behavioral rules into before-tool hooks that
- * block violations with 100% reliability and zero token cost.
- *
- * Override mechanism: if a rule fires, the agent can retry with a
- * `# steering-override: <rule-name> — <reason>` comment in the bash
- * command. The override is allowed through but logged via appendEntry.
+ * Wires the pure logic in `lib.ts` into pi's `tool_call` hook. Re-exports
+ * the public API so consumers can `import { Rule, isScratchPath, ... }`
+ * directly from `@samfp/pi-steering-hooks`.
  *
  * Inspired by: https://strandsagents.com/blog/steering-accuracy-beats-prompts-workflows/
  *
@@ -17,220 +14,162 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 
-// ─── Types ─────────────────────────────────────────────────────────
+import {
+	buildRules,
+	type CompiledRule,
+	evaluateRule,
+	extractOverride,
+	loadConfig,
+} from "./lib.js";
 
-export interface Rule {
-  name: string;
-  tool: "bash" | "write" | "edit";
-  /** Field to test — "command" for bash, "path" for write/edit, "content" for write */
-  field: "command" | "path" | "content";
-  /** Regex pattern string to match (violation = match) */
-  pattern: string;
-  /** Optional: only fire if this pattern also matches (AND condition) */
-  requires?: string;
-  /** Optional: don't fire if this pattern matches (exemption) */
-  unless?: string;
-  /** Message shown when blocked */
-  reason: string;
-  /** If true, no override allowed — hard block */
-  noOverride?: boolean;
-}
+// Re-export public API so downstream extensions / tooling can build on top.
+export {
+	type BashInput,
+	type BashRule,
+	buildRules,
+	compileRule,
+	type CompiledRule,
+	DEFAULT_RULES,
+	type EditInput,
+	type EditRule,
+	evaluateRule,
+	extractOverride,
+	extractRedirectTargets,
+	isScratchPath,
+	isSourceFile,
+	loadConfig,
+	type Rule,
+	SCRATCH_PATH_PREFIXES,
+	SOURCE_FILE_EXTENSION_RE,
+	type SteeringConfig,
+	stripBashComments,
+	stripHeredocBodies,
+	stripQuotedStrings,
+	testRule,
+	type WriteInput,
+	type WriteRule,
+} from "./lib.js";
 
-interface SteeringConfig {
-  /** Disable specific default rules by name */
-  disable?: string[];
-  /** Additional custom rules */
-  rules?: Rule[];
-}
-
-// ─── Default Rules (general-purpose) ───────────────────────────────
-
-const DEFAULT_RULES: Rule[] = [
-  {
-    name: "no-force-push",
-    tool: "bash",
-    field: "command",
-    pattern: "\\bgit\\s+push\\b.*--force(?!-with-lease)",
-    reason: "Force push rewrites remote history and can destroy teammates' work. Use `git push --force-with-lease` if you must, or better yet, create a new commit.",
-  },
-  {
-    name: "no-hard-reset",
-    tool: "bash",
-    field: "command",
-    pattern: "\\bgit\\s+reset\\s+--hard\\b",
-    reason: "Hard reset discards uncommitted changes permanently. Use `git stash` to save work first, or `git reset --soft` to keep changes staged.",
-  },
-  {
-    name: "no-rm-rf-slash",
-    tool: "bash",
-    field: "command",
-    pattern: "\\brm\\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\\s+/(?:\\s|$)",
-    reason: "Recursive force-delete from root is catastrophic. Specify a safe path.",
-    noOverride: true,
-  },
-  {
-    name: "conventional-commits",
-    tool: "bash",
-    field: "command",
-    pattern: "\\bgit\\s+commit\\b.*-m\\s+[\"'](?!(feat|fix|style|refactor|docs|test|chore|perf|ci|build|revert)(\\(.+\\))?(!)?: )",
-    reason: "Commit message must use Conventional Commits format: `type(scope): description`. Types: feat, fix, style, refactor, docs, test, chore, perf, ci, build, revert.",
-  },
-  {
-    name: "no-long-running-commands",
-    tool: "bash",
-    field: "command",
-    pattern: "\\b(npm\\s+run\\s+dev|npm\\s+start|yarn\\s+start|yarn\\s+dev|npx\\s+.*--watch|webpack\\s+(--watch|serve)|jest\\s+--watch|nodemon|tsc\\s+--watch)\\b",
-    reason: "Don't run long-running dev servers or watchers from bash — they block the agent. Use the process tool or run it in a separate terminal.",
-  },
-];
-
-// ─── Override Detection ────────────────────────────────────────────
-
-/**
- * Search text for a steering-override comment matching the given rule name.
- * Supports common comment syntaxes: # // /* <!-- -- %% ;; (single-line scan).
- */
-function extractOverride(text: string, ruleName: string): string | null {
-  // Match override after any common comment leader: # // /* <!-- -- %% ;;
-  const pattern = new RegExp(
-    `(?:#|//|/\\*|<!--|--|%%|;;)\\s*steering-override:\\s*${ruleName}\\s*[—–-]\\s*(.+?)\\s*(?:\\*/|-->)?\\s*$`,
-    "im",
-  );
-  const match = text.match(pattern);
-  return match ? match[1].trim() : null;
-}
-
-// ─── Config Loading ────────────────────────────────────────────────
-
-function loadConfig(): SteeringConfig {
-  const candidates = [
-    join(process.cwd(), "steering.json"),
-    join(process.env.HOME || "", ".pi", "agent", "steering.json"),
-  ];
-
-  for (const path of candidates) {
-    if (existsSync(path)) {
-      try {
-        return JSON.parse(readFileSync(path, "utf-8"));
-      } catch (err) {
-        console.error(`[steering-hooks] Failed to parse ${path}: ${err}`);
-      }
-    }
-  }
-  return {};
-}
-
-function buildRules(config: SteeringConfig): Rule[] {
-  const disabled = new Set(config.disable || []);
-  const rules = DEFAULT_RULES.filter((r) => !disabled.has(r.name));
-  if (config.rules) rules.push(...config.rules);
-  return rules;
-}
-
-// ─── Rule Evaluation ───────────────────────────────────────────────
-
-function testRule(rule: Rule, value: string): boolean {
-  if (!new RegExp(rule.pattern).test(value)) return false;
-  if (rule.requires && !new RegExp(rule.requires).test(value)) return false;
-  if (rule.unless && new RegExp(rule.unless).test(value)) return false;
-  return true;
-}
-
-// ─── Extension Entry Point ─────────────────────────────────────────
+// ─── Extension entry point ─────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
-  const config = loadConfig();
-  const rules = buildRules(config);
+	const config = loadConfig();
+	const rules = buildRules(config);
 
-  pi.on("tool_call", async (event, _ctx) => {
-    for (const rule of rules) {
-      // Match tool type
-      if (rule.tool === "bash" && isToolCallEventType("bash", event)) {
-        const cmd = event.input.command;
-        if (!testRule(rule, cmd)) continue;
+	pi.on("tool_call", async (event, _ctx) => {
+		for (const compiled of rules) {
+			const result = await checkRule(pi, compiled, event);
+			if (result) return result;
+		}
+	});
+}
 
-        // Check override
-        if (!rule.noOverride) {
-          const overrideReason = extractOverride(cmd, rule.name);
-          if (overrideReason) {
-            pi.appendEntry("steering-override", {
-              rule: rule.name,
-              reason: overrideReason,
-              command: cmd,
-              timestamp: new Date().toISOString(),
-            });
-            return;
-          }
-        }
+interface BlockResult {
+	block: true;
+	reason: string;
+}
 
-        const overrideHint = rule.noOverride
-          ? ""
-          : ` To override, retry with: # steering-override: ${rule.name} — <reason>`;
+/**
+ * Evaluate a single compiled rule against the event. Returns a block result
+ * if the rule fires and isn't overridden; null otherwise.
+ */
+async function checkRule(
+	pi: ExtensionAPI,
+	compiled: CompiledRule,
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	event: any,
+): Promise<BlockResult | null> {
+	const { rule } = compiled;
 
-        return {
-          block: true,
-          reason: `[steering:${rule.name}] ${rule.reason}${overrideHint}`,
-        };
-      }
+	if (rule.tool === "bash" && isToolCallEventType("bash", event)) {
+		const input = event.input;
+		if (!evaluateRule(compiled, input)) return null;
 
-      if (rule.tool === "write" && isToolCallEventType("write", event)) {
-        const value = rule.field === "path" ? event.input.path : event.input.content;
-        if (!testRule(rule, value)) continue;
+		if (!rule.noOverride) {
+			const reason = extractOverride(input.command, rule.name);
+			if (reason) {
+				pi.appendEntry("steering-override", {
+					rule: rule.name,
+					reason,
+					command: input.command,
+					timestamp: new Date().toISOString(),
+				});
+				return null;
+			}
+		}
 
-        // Check override in file content
-        if (!rule.noOverride) {
-          const overrideReason = extractOverride(event.input.content || "", rule.name);
-          if (overrideReason) {
-            pi.appendEntry("steering-override", {
-              rule: rule.name,
-              reason: overrideReason,
-              path: event.input.path,
-              timestamp: new Date().toISOString(),
-            });
-            return;
-          }
-        }
+		return makeBlock(rule);
+	}
 
-        const overrideHint = rule.noOverride
-          ? ""
-          : ` To override, include a comment in the file content: // steering-override: ${rule.name} — <reason>`;
+	if (rule.tool === "write" && isToolCallEventType("write", event)) {
+		const input = event.input;
+		if (!evaluateRule(compiled, input)) return null;
 
-        return {
-          block: true,
-          reason: `[steering:${rule.name}] ${rule.reason}${overrideHint}`,
-        };
-      }
+		if (!rule.noOverride) {
+			const reason = extractOverride(input.content || "", rule.name);
+			if (reason) {
+				pi.appendEntry("steering-override", {
+					rule: rule.name,
+					reason,
+					path: input.path,
+					timestamp: new Date().toISOString(),
+				});
+				return null;
+			}
+		}
 
-      if (rule.tool === "edit" && isToolCallEventType("edit", event)) {
-        if (rule.field === "path" && testRule(rule, event.input.path)) {
-          // Check override in any edit's newText
-          if (!rule.noOverride && Array.isArray(event.input.edits)) {
-            const allNewText = event.input.edits.map((e: { newText?: string }) => e.newText || "").join("\n");
-            const overrideReason = extractOverride(allNewText, rule.name);
-            if (overrideReason) {
-              pi.appendEntry("steering-override", {
-                rule: rule.name,
-                reason: overrideReason,
-                path: event.input.path,
-                timestamp: new Date().toISOString(),
-              });
-              return;
-            }
-          }
+		return makeBlock(rule, "write");
+	}
 
-          const overrideHint = rule.noOverride
-            ? ""
-            : ` To override, include a comment in the edit's newText: // steering-override: ${rule.name} — <reason>`;
+	if (rule.tool === "edit" && isToolCallEventType("edit", event)) {
+		const input = event.input;
+		if (!evaluateRule(compiled, input)) return null;
 
-          return {
-            block: true,
-            reason: `[steering:${rule.name}] ${rule.reason}${overrideHint}`,
-          };
-        }
-      }
-    }
-  });
+		if (!rule.noOverride) {
+			const newText = Array.isArray(input.edits)
+				? input.edits.map((e) => e.newText || "").join("\n")
+				: "";
+			const reason = extractOverride(newText, rule.name);
+			if (reason) {
+				pi.appendEntry("steering-override", {
+					rule: rule.name,
+					reason,
+					path: input.path,
+					timestamp: new Date().toISOString(),
+				});
+				return null;
+			}
+		}
+
+		return makeBlock(rule, "edit");
+	}
+
+	return null;
+}
+
+function makeBlock(
+	rule: { name: string; reason: string; noOverride?: boolean },
+	tool: "bash" | "write" | "edit" = "bash",
+): BlockResult {
+	let hint = "";
+	if (!rule.noOverride) {
+		const target =
+			tool === "bash"
+				? `# steering-override: ${rule.name} — <reason>`
+				: tool === "write"
+					? `// steering-override: ${rule.name} — <reason>`
+					: `// steering-override: ${rule.name} — <reason>`;
+		const where =
+			tool === "bash"
+				? "retry with"
+				: tool === "write"
+					? "include a comment in the file content:"
+					: "include a comment in the edit's newText:";
+		hint = ` To override, ${where} ${target}`;
+	}
+	return {
+		block: true,
+		reason: `[steering:${rule.name}] ${rule.reason}${hint}`,
+	};
 }

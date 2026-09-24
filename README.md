@@ -9,10 +9,12 @@ Inspired by [Strands Agents: Steering Accuracy Beats Prompts](https://strandsage
 ## Install
 
 ```bash
-pi install @samfp/pi-steering-hooks
+pi install npm:@samfp/pi-steering-hooks
 ```
 
 ## Default Rules
+
+**Repo safety:**
 
 | Rule | Tool | What it blocks |
 |------|------|---------------|
@@ -21,6 +23,30 @@ pi install @samfp/pi-steering-hooks
 | `no-rm-rf-slash` | bash | `rm -rf /` (catastrophic, no override allowed) |
 | `conventional-commits` | bash | Non-conventional `git commit -m` messages |
 | `no-long-running-commands` | bash | Dev servers and watchers that block the agent |
+
+**File-authoring guardrails (added in 0.3.0):** steer the agent toward the `write` and `edit` tools (which show diffs and run through LSP) instead of bash commands that author files invisibly.
+
+| Rule | Tool | What it blocks |
+|------|------|---------------|
+| `no-sed-inplace` | bash | `sed -i ...` (in-place edits without diff review) |
+| `no-perl-inplace` | bash | `perl -i` / `perl -pi` |
+| `no-awk-inplace` | bash | `awk -i inplace` |
+| `no-heredoc-to-file` | bash | `cat <<EOF > path` and friends authoring source files |
+| `no-redirect-source-author` | bash | `echo\|printf\|cat … > file.<sourceext>` |
+| `no-tee-source` | bash | `tee file.<sourceext>` |
+
+The file-authoring rules have **two structural escape hatches** so legitimate generation pipelines aren't blocked:
+
+1. **Script pattern** — `write` a `tools/refactor.py` or `scripts/gen.sh`, then run it. Subprocess writes are not inspected.
+2. **Scratch directories** — redirects into `/tmp/`, `/dev/`, `dist/`, `build/`, `generated/`, `out/`, `reports/`, `coverage/`, `target/`, `.cache/` are always allowed.
+
+Plus the standard per-command override (`# steering-override: <rule> — <reason>`) for one-off cases.
+
+If you don't want a default rule, disable it via `steering.json`:
+
+```json
+{ "disable": ["no-tee-source", "conventional-commits"] }
+```
 
 ## Override Mechanism
 
@@ -45,7 +71,7 @@ Create `steering.json` in your project root or `~/.pi/agent/`:
       "tool": "bash",
       "field": "command",
       "pattern": "\\bgit\\s+push\\b",
-      "reason": "Use `cr` instead of `git push`."
+      "reason": "Pushes go through the project's review CLI, not `git push`."
     },
     {
       "name": "aws-requires-profile",
@@ -97,6 +123,80 @@ Checked in order (first found wins):
 6. Overrides are logged via `appendEntry` for audit
 
 No tokens spent on rule enforcement. No prompt drift. No "oops, the model forgot the rule this time."
+
+## Programmatic API
+
+The package exports its internals so other extensions can build on top:
+
+```ts
+import {
+  // Types
+  type Rule, type BashRule, type WriteRule, type EditRule,
+  type BashInput, type WriteInput, type EditInput,
+  type CompiledRule, type SteeringConfig,
+
+  // Defaults
+  DEFAULT_RULES,
+
+  // Path helpers — useful when authoring file-authoring guardrails
+  SCRATCH_PATH_PREFIXES, isScratchPath,
+
+  // Shell-string helpers — strip noise before scanning for shell metachars
+  stripHeredocBodies, stripQuotedStrings, stripBashComments,
+
+  // Rule lifecycle
+  compileRule, buildRules, evaluateRule, testRule,
+
+  // Override extraction
+  extractOverride,
+
+  // Config loader (`./steering.json` then `~/.pi/agent/steering.json`)
+  loadConfig,
+} from "@samfp/pi-steering-hooks";
+```
+
+### Function-form rules (procedural)
+
+When a rule needs more than a regex — e.g. parsing structure, applying multi-stage transforms, or consulting a path allowlist — use the `test` function form instead of `pattern`:
+
+```ts
+import {
+  type BashRule,
+  isScratchPath,
+  stripHeredocBodies,
+  stripQuotedStrings,
+} from "@samfp/pi-steering-hooks";
+
+const noHeredocToFile: BashRule = {
+  name: "no-heredoc-to-file",
+  tool: "bash",
+  reason:
+    "Use the `write` tool to author files. Heredoc-to-file hides content from diff review and skips LSP.",
+  test: ({ command }) => {
+    if (!/<<[-~]?\s*['"]?\w+['"]?/.test(command)) return false;
+    // Strip heredoc bodies + quotes so embedded `>` chars don't false-positive
+    // on Python comparisons, awk programs, etc.
+    const cleaned = stripQuotedStrings(stripHeredocBodies(command));
+    for (const m of cleaned.matchAll(/>>?\s*([^\s|&;<>()]+)/g)) {
+      const target = m[1].replace(/^['"]|['"]$/g, "");
+      if (target.startsWith("&")) continue;
+      if (isScratchPath(target)) continue;
+      return true;
+    }
+    return false;
+  },
+};
+```
+
+`pattern` and `test` are mutually exclusive — `compileRule` throws if a rule has both or neither.
+
+Function rules can only be added in code (not from `steering.json`, which is JSON).
+
+## Why heredoc-stripping matters
+
+A naive `>` scan against `python3 - <<'EOF' ... if x > 80: ... EOF` will treat the Python comparison as a shell redirect to a file named `80:`. The exported `stripHeredocBodies` helper removes heredoc bodies (preserving the opener line, where real shell redirects often live) before metachar scanning. Same logic applies to `stripQuotedStrings` for `grep '>' file` style false positives.
+
+The regression case is covered in `index.test.ts` so it can't come back.
 
 ## License
 
